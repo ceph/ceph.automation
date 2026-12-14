@@ -1,0 +1,2 @@
+bugfixes:
+  - ceph_fs_volume - pass ``infinite`` instead of ``null`` when resizing a subvolume or subvolume group with ``size=0``.

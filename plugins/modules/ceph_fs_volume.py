@@ -427,7 +427,8 @@ def run_module():
             if rc == 0:
                 changed = True
         elif need_resize(module, out):
-            rc, cmd, out, err = resize_fs_volume(module, name, volume_type, parent_volume, parent_group, str_size)
+            resize_size = str(size) if size > 0 else 'infinite'
+            rc, cmd, out, err = resize_fs_volume(module, name, volume_type, parent_volume, parent_group, resize_size)
             if rc == 0:
                 changed = True
     elif state == "absent" and rc == 0:
