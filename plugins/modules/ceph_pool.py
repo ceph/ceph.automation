@@ -127,6 +127,22 @@ options:
             - Set the pool application on the pool.
         type: str
         required: false
+    bulk:
+        description:
+            - Enable or disable the bulk flag on the pool.
+        type: bool
+        required: false
+    allow_ec_overwrites:
+        description:
+            - Enable or disable erasure-coded pool overwrites.
+        type: bool
+        required: false
+    allow_ec_optimizations:
+        description:
+            - Enable or disable erasure-coded pool optimizations.
+            - Once enabled, this option cannot be disabled.
+        type: bool
+        required: false
 '''
 
 EXAMPLES = '''
@@ -154,13 +170,15 @@ try:
         pre_generate_cmd, \
         is_containerized, \
         exec_command, \
-        exit_module
+        exit_module, \
+        fatal
 except ImportError:
     from module_utils.ceph_common import generate_cmd, \
         pre_generate_cmd, \
         is_containerized, \
         exec_command, \
-        exit_module
+        exit_module, \
+        fatal
 
 
 import datetime
@@ -323,8 +341,10 @@ def get_pool_details(module,
 
     rc, cmd, out, err = exec_command(module, cmd)
 
-    if rc == 0:
-        out = [p for p in json.loads(out.strip()) if p['pool_name'] == name][0]
+    if rc != 0:
+        return rc, cmd, out, err
+
+    out = [p for p in json.loads(out.strip()) if p['pool_name'] == name][0]
 
     _rc, _cmd, application_pool, _err = exec_command(module,
                                                      get_application_pool(cluster,    # noqa: E501
@@ -370,20 +390,108 @@ def compare_pool_config(user_pool_config, running_pool_details):
     filter_keys = ['pg_num', 'pg_placement_num', 'size', 'min_size',
                    'pg_autoscale_mode', 'target_size_ratio']
     for key in filter_keys:
-        if (str(running_pool_details[key]) != user_pool_config[key]['value'] and  # noqa: E501
+        if (str(running_pool_details[key]) != user_pool_config[key]['value'] and
                 user_pool_config[key]['value']):
             delta[key] = user_pool_config[key]
+
+    flag_mapping = {
+        'bulk': 'bulk',
+        'allow_ec_overwrites': 'ec_overwrites',
+        'allow_ec_optimizations': 'ec_optimizations'
+    }
+
+    running_flags = running_pool_details.get('flags_names', '')
+    if isinstance(running_flags, str):
+        running_flags = running_flags.split(',')
+
+    running_flags = [
+        flag.strip() for flag in (running_flags or [])
+    ]
+
+    for key, flag in flag_mapping.items():
+        requested_value = user_pool_config[key]['value']
+
+        if requested_value is not None:
+            current_value = flag in running_flags
+
+            if current_value != requested_value:
+                delta[key] = user_pool_config[key]
 
     if (running_pool_details['application'] !=
             user_pool_config['application']['value'] and
             user_pool_config['application']['value']):
         delta['application'] = {}
-        delta['application']['new_application'] = user_pool_config['application']['value']  # noqa: E501
-        # to be improved (for update_pools()...)
+        delta['application']['new_application'] = user_pool_config['application']['value']
         delta['application']['value'] = delta['application']['new_application']
-        delta['application']['old_application'] = running_pool_details['application']  # noqa: E501
+        delta['application']['old_application'] = running_pool_details['application']
 
     return delta
+
+
+
+def validate_pool_flags(user_pool_config, running_flags, module):
+    '''
+    Validate pool flags that cannot be disabled after enabling.
+    '''
+
+    if isinstance(running_flags, str):
+        running_flags = running_flags.split(',')
+
+    running_flags = [
+        flag.strip() for flag in (running_flags or [])
+    ]
+
+    if (user_pool_config['allow_ec_optimizations']['value'] is False and
+            'ec_optimizations' in running_flags):
+        fatal(
+            message="allow_ec_optimizations cannot be disabled once enabled",
+            module=module
+        )
+
+
+def set_pool_config_options(module, cluster, name,
+                            user, user_key, user_pool_config,
+                            container_image=None):
+    '''
+    Set additional configuration options on a pool.
+    '''
+
+    pool_options = [
+        'bulk',
+        'allow_ec_overwrites',
+        'allow_ec_optimizations'
+    ]
+
+    rc, cmd, out, err = 0, [], '', ''
+
+    for option in pool_options:
+        value = user_pool_config[option]['value']
+
+        if value is None:
+            continue
+
+        args = [
+            'set',
+            name,
+            user_pool_config[option]['cli_set_opt'],
+            str(value).lower()
+        ]
+
+        pool_cmd = generate_cmd(
+            sub_cmd=['osd', 'pool'],
+            args=args,
+            cluster=cluster,
+            user=user,
+            user_key=user_key,
+            container_image=container_image
+        )
+
+        rc, cmd, out, err = exec_command(module, pool_cmd)
+
+        if rc != 0:
+            return rc, cmd, out, err
+
+    return rc, cmd, out, err
 
 
 def list_pools(cluster,
@@ -494,10 +602,16 @@ def update_pool(module, cluster, name,
 
     for key in delta.keys():
         if key != 'application':
+            value = delta[key]['value']
+
+            if key in ['bulk', 'allow_ec_overwrites',
+                       'allow_ec_optimizations']:
+                value = str(value).lower()
+
             args = ['set',
                     name,
                     delta[key]['cli_set_opt'],
-                    delta[key]['value']]
+                    value]
 
             cmd = generate_cmd(sub_cmd=['osd', 'pool'],
                                args=args,
@@ -544,6 +658,9 @@ def run_module():
         rule_name=dict(type='str', required=False, default=None),
         expected_num_objects=dict(type='str', required=False, default="0"),
         application=dict(type='str', required=False, default=None),
+        bulk=dict(type='bool', required=False, default=None),
+        allow_ec_overwrites=dict(type='bool', required=False, default=None),
+        allow_ec_optimizations=dict(type='bool', required=False, default=None),
     )
 
     module = AnsibleModule(
@@ -563,6 +680,9 @@ def run_module():
     pg_autoscale_mode = module.params.get('pg_autoscale_mode')
     target_size_ratio = module.params.get('target_size_ratio')
     application = module.params.get('application')
+    bulk = module.params.get('bulk')
+    allow_ec_overwrites = module.params.get('allow_ec_overwrites')
+    allow_ec_optimizations = module.params.get('allow_ec_optimizations')
 
     if (module.params.get('pg_autoscale_mode').lower() in
             ['true', 'on', 'yes']):
@@ -601,7 +721,14 @@ def run_module():
         'crush_rule': {'value': rule_name, 'cli_set_opt': 'crush_rule'},
         'expected_num_objects': {'value': expected_num_objects},
         'size': {'value': size, 'cli_set_opt': 'size'},
-        'min_size': {'value': min_size, 'cli_set_opt': 'min_size'}
+        'min_size': {'value': min_size, 'cli_set_opt': 'min_size'},
+        'bulk': {'value': bulk, 'cli_set_opt': 'bulk'},
+        'allow_ec_overwrites': {
+            'value': allow_ec_overwrites,
+            'cli_set_opt': 'allow_ec_overwrites'},
+        'allow_ec_optimizations': {
+            'value': allow_ec_optimizations,
+            'cli_set_opt': 'allow_ec_optimizations'}
     }
 
     startd = datetime.datetime.now()
@@ -629,6 +756,21 @@ def run_module():
                                                     user,
                                                     user_key,
                                                     container_image=container_image)  # noqa: E501
+
+            if running_pool_details[0] != 0:
+                fatal(
+                    message="Failed to retrieve pool details: {}".format(
+                        running_pool_details[3]
+                    ),
+                    module=module
+                )
+
+            validate_pool_flags(
+                user_pool_config,
+                running_pool_details[2].get('flags_names', ''),
+                module
+            )
+
             user_pool_config['pg_placement_num'] = {'value': str(running_pool_details[2]['pg_placement_num']), 'cli_set_opt': 'pgp_num'}  # noqa: E501
             delta = compare_pool_config(user_pool_config,
                                         running_pool_details[2])
@@ -657,7 +799,19 @@ def run_module():
                                                          user_key,
                                                          user_pool_config=user_pool_config,  # noqa: E501
                                                          container_image=container_image))  # noqa: E501
-            if user_pool_config['application']['value']:
+
+            if rc == 0:
+                rc, cmd, out, err = set_pool_config_options(
+                    module,
+                    cluster,
+                    name,
+                    user,
+                    user_key,
+                    user_pool_config,
+                    container_image=container_image
+                )
+
+            if rc == 0 and user_pool_config['application']['value']:
                 rc, cmd, out, err = exec_command(module,
                                            enable_application_pool(cluster,
                                                                    name,
