@@ -1,7 +1,7 @@
 import os
 import sys
 from ansible_collections.ceph.automation.plugins.modules import ceph_pool
-from mock.mock import patch
+from mock.mock import MagicMock, patch
 import pytest
 
 sys.path.append('./library')
@@ -132,6 +132,18 @@ class TestCephPoolModule(object):
             'min_size': {
                 'value': '1',
                 'cli_set_opt': 'min_size'
+            },
+            'bulk': {
+                'value': None,
+                'cli_set_opt': 'bulk'
+            },
+            'allow_ec_overwrites': {
+                'value': None,
+                'cli_set_opt': 'allow_ec_overwrites'
+            },
+            'allow_ec_optimizations': {
+                'value': None,
+                'cli_set_opt': 'allow_ec_optimizations'
             },
             'pg_placement_num': {
                 'value': '32',
@@ -673,3 +685,164 @@ class TestCephPoolModule(object):
                                     fake_user, fake_user_key, container_image=fake_container_image_name)
 
         assert cmd == expected_command
+
+
+    @pytest.mark.parametrize(
+        "option,flag",
+        [
+            ("bulk", "bulk"),
+            ("allow_ec_overwrites", "ec_overwrites"),
+            ("allow_ec_optimizations", "ec_optimizations")
+        ]
+    )
+    @pytest.mark.parametrize("requested,current", [
+        (True, False),
+        (False, True),
+        (True, True),
+        (False, False)
+    ])
+    def test_compare_pool_config_new_flags(
+            self, option, flag, requested, current):
+        self.fake_user_pool_config[option]['value'] = requested
+        self.fake_running_pool_details['flags_names'] = (
+            'hashpspool,creating,' + flag if current
+            else 'hashpspool,creating'
+        )
+
+        delta = ceph_pool.compare_pool_config(
+            self.fake_user_pool_config,
+            self.fake_running_pool_details
+        )
+
+        if requested != current:
+            assert delta[option]['value'] is requested
+        else:
+            assert option not in delta
+
+    @pytest.mark.parametrize(
+        "option",
+        ["bulk", "allow_ec_overwrites", "allow_ec_optimizations"]
+    )
+    @pytest.mark.parametrize("value", [True, False])
+    def test_update_pool_new_flags(self, monkeypatch, option, value):
+        generated_commands = []
+        executed_commands = []
+
+        def fake_generate_cmd(**kwargs):
+            generated_commands.append(kwargs)
+            return ["ceph"] + kwargs['args']
+
+        def fake_exec_command(module, command):
+            executed_commands.append(command)
+            return 0, command, "", ""
+
+        monkeypatch.setattr(ceph_pool, "generate_cmd", fake_generate_cmd)
+        monkeypatch.setattr(ceph_pool, "exec_command", fake_exec_command)
+
+        delta = {
+            option: {
+                'value': value,
+                'cli_set_opt': self.fake_user_pool_config[option]['cli_set_opt']
+            }
+        }
+
+        ceph_pool.update_pool(
+            None, fake_cluster_name, fake_pool_name,
+            fake_user, fake_user_key, delta
+        )
+
+        assert generated_commands[0]['args'][-1] == str(value).lower()
+        assert executed_commands[0][-1] == str(value).lower()
+
+    def test_set_pool_config_options(self, monkeypatch):
+        generated_commands = []
+        executed_commands = []
+
+        def fake_generate_cmd(**kwargs):
+            generated_commands.append(kwargs)
+            return ["ceph"] + kwargs['args']
+
+        def fake_exec_command(module, command):
+            executed_commands.append(command)
+            return 0, command, "", ""
+
+        monkeypatch.setattr(ceph_pool, "generate_cmd", fake_generate_cmd)
+        monkeypatch.setattr(ceph_pool, "exec_command", fake_exec_command)
+
+        for option in [
+            'bulk',
+            'allow_ec_overwrites',
+            'allow_ec_optimizations'
+        ]:
+            self.fake_user_pool_config[option]['value'] = True
+
+        result = ceph_pool.set_pool_config_options(
+            None, fake_cluster_name, fake_pool_name,
+            fake_user, fake_user_key, self.fake_user_pool_config
+        )
+
+        assert result[0] == 0
+        assert len(generated_commands) == 3
+        assert len(executed_commands) == 3
+        assert all(command[-1] == 'true' for command in executed_commands)
+
+    def test_set_pool_config_options_skips_none(self, monkeypatch):
+        def fake_exec_command(module, command):
+            pytest.fail("No command should run for None values")
+
+        monkeypatch.setattr(ceph_pool, "exec_command", fake_exec_command)
+
+        result = ceph_pool.set_pool_config_options(
+            None, fake_cluster_name, fake_pool_name,
+            fake_user, fake_user_key, self.fake_user_pool_config
+        )
+
+        assert result[0] == 0
+
+    def test_set_pool_config_options_stops_on_failure(self, monkeypatch):
+        calls = []
+
+        def fake_generate_cmd(**kwargs):
+            return ["ceph"] + kwargs['args']
+
+        def fake_exec_command(module, command):
+            calls.append(command)
+            return 1, command, "", "command failed"
+
+        monkeypatch.setattr(ceph_pool, "generate_cmd", fake_generate_cmd)
+        monkeypatch.setattr(ceph_pool, "exec_command", fake_exec_command)
+
+        self.fake_user_pool_config['bulk']['value'] = True
+        self.fake_user_pool_config['allow_ec_overwrites']['value'] = True
+
+        result = ceph_pool.set_pool_config_options(
+            None, fake_cluster_name, fake_pool_name,
+            fake_user, fake_user_key, self.fake_user_pool_config
+        )
+
+        assert result[0] == 1
+        assert len(calls) == 1
+
+    def test_validate_pool_flags_rejects_disabling_optimizations(self):
+        module = MagicMock()
+        self.fake_user_pool_config['allow_ec_optimizations']['value'] = False
+
+        ceph_pool.validate_pool_flags(
+            self.fake_user_pool_config,
+            'hashpspool,ec_optimizations',
+            module
+        )
+
+        module.fail_json.assert_called_once()
+
+    def test_validate_pool_flags_allows_enabled_optimizations(self):
+        module = MagicMock()
+        self.fake_user_pool_config['allow_ec_optimizations']['value'] = True
+
+        ceph_pool.validate_pool_flags(
+            self.fake_user_pool_config,
+            'hashpspool,ec_optimizations',
+            module
+        )
+
+        module.fail_json.assert_not_called()
